@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include <set>
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -9532,7 +9533,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return t->nb[1] % in == 0 && t->nb[2] % in == 0 && t->nb[3] % in == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % in == 0;
     };
     auto vk_dev = ctx->device.get();
-    const bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
+    static const bool xe_fa_env_disable = getenv("GGML_VK_DISABLE_XE_FA") != nullptr;
+    const bool xe_fa_supported_platform = !xe_fa_env_disable && vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
     const bool xe_fa_candidate = xe_fa_supported_platform && neq0 % 32 == 0 && nev0 % 16 == 0 &&
                                  q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
                                  mask != nullptr && mask->type == GGML_TYPE_F16 &&
@@ -9819,6 +9821,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    if (getenv("GGML_VK_FA_DEBUG")) {
+        static std::set<std::string> seen;
+        char buf[256];
+        snprintf(buf, sizeof(buf), "FA_PATH N=%d KV=%d HSK=%d HSV=%d gqa=%d k=%s -> %s (xe_shmem=%zu max=%u) Br=%u Bc=%u",
+            (int)N, (int)KV, (int)HSK, (int)HSV, (int)gqa_ratio, ggml_type_name(k->type),
+            xe_fa_opt ? (xe_fa_use_2phases ? "XE_DECODE_2PH" : "XE_PREFILL") :
+            tuning_params.path == FA_SCALAR ? "SCALAR" : tuning_params.path == FA_COOPMAT1 ? "COOPMAT1" : "COOPMAT2",
+            (size_t)xe_fa_params.shmem_sz, ctx->device->properties.limits.maxComputeSharedMemorySize,
+            tuning_params.block_rows, tuning_params.block_cols);
+        std::string key = std::string(buf).substr(0, std::string(buf).find(" KV=")) + std::string(buf).substr(std::string(buf).find(" ->"));
+        if (seen.insert(key).second) fprintf(stderr, "%s\n", buf);
+    }
     if (!xe_fa_opt) {
         assert(pipeline);
         // Compile early to initialize wg_denoms.
