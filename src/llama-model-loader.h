@@ -69,6 +69,8 @@ struct llama_model_loader {
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
+    static const int TENSOR_F32_TO_F16      = 1 << 7; // an F32 tensor in a non-host buffer is stored as F16 (converted while loading)
+    static const int TENSOR_F32_TO_BF16     = 1 << 8; // same, as BF16
 
     int n_kv      = 0;
     int n_tensors = 0;
