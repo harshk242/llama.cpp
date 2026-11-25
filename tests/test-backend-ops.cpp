@@ -16263,6 +16263,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_inkling_convolve(1024, 4, n_tokens, 1));
     }
     test_cases.emplace_back(new test_inkling_convolve(100, 3, 5, 1));
+    for (int64_t n_tokens : { 1, 3, 512 }) {
+        test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 8.0f));
+    }
+    test_cases.emplace_back(new test_situ({100, 3, 70}, 2.0f, 0.5f));
     test_cases.emplace_back(new test_inkling_convolve(1024, 4, 6, 2));  // two sequences: not fused
     test_cases.emplace_back(new test_inkling_mix(4096, 3, 2, 3));  // the most channels the fusion takes
     test_cases.emplace_back(new test_inkling_mix(4100, 3, 2, 3));  // too many: not fused
