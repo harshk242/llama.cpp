@@ -13784,9 +13784,13 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
 
-    // tournament path is faster where it fits; use radix-select only past its k limit
+    // tournament path where it fits; radix-select past its k limit, and on Intel for rows of 1000+ columns,
+    // where the tournament passes cost more (except a single row longer than 8192)
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    static const bool radix_intel_disable = getenv("GGML_VK_TOPK_RADIX_DISABLE") != nullptr;
+    const bool radix_intel = !radix_intel_disable && ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->pipeline_topk_radix_f32 != nullptr &&
+                             ncols >= 1000 && (nrows >= 16 || ncols <= 8192);
+    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr || radix_intel) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
