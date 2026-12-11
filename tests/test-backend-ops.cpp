@@ -16209,6 +16209,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,  33, 1, 1, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 100, 1, 1, false, true));
 
+    // scalar gate at D=128: decode, token chunk tails, several sequences, v_repeat, strides
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   1, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  17, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, 100, 2, 3));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 513, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  64, 2, 1, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  40, 1, 2, false, false, false, true, true, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, 300, 1, 1, false, false, true));
+
     // KDA at D=128: decode, prefill, tails, strides, and snapshots.
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128,   1, 1, 1, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  64, 1, 1, false, true));
@@ -16364,6 +16373,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int kv : {8448, 16384, 16896, 25088, 33280, 40960, 65280}) {
             test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {kv, 512, 1, 1}, true, false, GGML_TYPE_F16, {20, 1}, 0.1f, 0.0f, false));
             test_cases.emplace_back(new test_soft_max_f16({kv, 512, 1, 1}, 20, 0.1f));
+        }
+        return test_cases;
+    }
+    // Qwen4-35B-A3B prefill shapes (ubatch 512-2048): GDN with 16 q/k heads and 32 v heads (d=128), and the QSA
+    // indexer top-k (512 pools of 4 cells out of n_kv/4 pools per token) at depths 8K, 32K, 64K
+    if (getenv("QWEN4_PERF")) {
+        for (int T : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048}) {
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 2));
+        }
+        for (int n_pool : {2304, 8448, 16640}) {
+            for (int nrows : {512, 1024}) {
+                test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, nrows, 1, 1}, 512));
+            }
         }
         return test_cases;
     }

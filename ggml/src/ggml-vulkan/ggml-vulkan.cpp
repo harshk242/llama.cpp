@@ -4560,6 +4560,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
         GGML_UNUSED(gdn_chunked);
         GGML_UNUSED(gdn_shmem);
+
+        // Intel without the chunked path: token-tiled scan, one workgroup per head (4 lanes x 2 columns per lane,
+        // 16-token chunks of q/k/v/g/beta in shared memory). Faster than the column scan at any token count.
+        const bool gdn_tile_sg16 = device->subgroup_size_control && device->subgroup_min_size <= 16u && device->subgroup_max_size >= 16u;
+        const uint32_t gdn_tile_shmem = 2 * 16 * (128 / 4 + 4) * 16 + 16 * 128 * 4 + 2 * 16 * 4;
+        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_clustered && gdn_tile_sg16 && gdn_tile_shmem <= gdn_shmem &&
+            getenv("GGML_VK_DISABLE_GDN_TILE") == nullptr) {
+            ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_tile, "gated_delta_net_tile_f32",
+                gated_delta_net_tile_f32_len, gated_delta_net_tile_f32_data, "main", 7, sizeof(vk_op_gated_delta_net_push_constants),
+                {1, 1, 128}, {256, 16, 4, 2}, 1, true, true, 16);
+        }
     }
 
     // Pad 96 states to a 128-thread workgroup for 32- and 64-lane subgroups.
@@ -12574,13 +12585,17 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         }
     }
 
+    const vk_pipeline & tile = ctx->device->pipeline_gated_delta_net_tile;
+    const bool use_tile = !use_cm && tile != nullptr && src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && !replay;
+
     const uint32_t cm_V = use_cm2 ? GGML_VK_GDN_CM2_V : (use_v128 ? 128u : (use_v32 ? 32u : GGML_VK_GDN_CM_V));
 
     vk_pipeline pipeline = use_v128
         ? cm_v128
         : use_v32 ? cm_v32
-        : (use_cm ? cm
-                   : ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op));
+        : use_cm ? cm
+        : use_tile ? tile
+        : ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -12662,7 +12677,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf, mirror_buf},
             pc, groups);
-    } else if (use_cm && !replay) {
+    } else if ((use_cm && !replay) || use_tile) {
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf},
             pc, groups);

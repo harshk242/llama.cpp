@@ -1,0 +1,160 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_clustered : enable
+
+// GATED_DELTA_NET with S_V = 128, scalar gate, one state snapshot, no replay.
+// A workgroup owns COLS columns of one head. LPC lanes share CPL columns, each lane keeps ROWS rows of them.
+// q, k, g, beta and v of CHUNK tokens are staged in shared memory; a lane reads its q/k rows once for CPL columns.
+
+layout(constant_id = 0) const uint WG_SIZE = 128;
+layout(constant_id = 1) const uint CHUNK = 16;
+layout(constant_id = 2) const uint LPC = 4;
+layout(constant_id = 3) const uint CPL = 1;
+
+const uint S_V = 128;
+const uint ROWS = S_V / LPC;
+const uint COLS = WG_SIZE / LPC * CPL;
+// one vec4 of padding per row block, so the lanes of a column read different banks
+const uint KQ_STRIDE = S_V / 4 + LPC;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint H;
+    uint n_tokens;
+    uint n_seqs;
+    uint s_off;
+    uint sq1, sq2, sq3;
+    uint sk1, sk2, sk3;
+    uint sv1, sv2, sv3;
+    uint sb1, sb2, sb3;
+    uint neq1, rq3;
+    float scale;
+    uint K;
+};
+
+layout(binding = 0) readonly  buffer QBuf     { float data_q[];     };
+layout(binding = 1) readonly  buffer KBuf     { float data_k[];     };
+layout(binding = 2) readonly  buffer VBuf     { float data_v[];     };
+layout(binding = 3) readonly  buffer GBuf     { float data_g[];     };
+layout(binding = 4) readonly  buffer BetaBuf  { float data_beta[];  };
+layout(binding = 5) readonly  buffer StateBuf { float data_state[]; };
+layout(binding = 6)           buffer DstBuf   { float data_dst[];   };
+
+shared vec4  sh_k[CHUNK * KQ_STRIDE];
+shared vec4  sh_q[CHUNK * KQ_STRIDE];
+shared float sh_v[CHUNK * COLS];
+shared float sh_g[CHUNK];
+shared float sh_b[CHUNK];
+
+float reduce_lanes(float x) {
+    switch (LPC) {
+        case 1u:  return x;
+        case 2u:  return subgroupClusteredAdd(x, 2u);
+        case 4u:  return subgroupClusteredAdd(x, 4u);
+        case 8u:  return subgroupClusteredAdd(x, 8u);
+        default:  return subgroupClusteredAdd(x, 16u);
+    }
+}
+
+void main() {
+    const uint head_id = gl_WorkGroupID.x;
+    const uint seq_id  = gl_WorkGroupID.y;
+    const uint col0    = gl_WorkGroupID.z * COLS;
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint j       = tid % LPC;
+    const uint c       = tid / LPC * CPL;
+
+    const uint iq1 = head_id % neq1;
+    const uint iq3 = seq_id / rq3;
+
+    const uint state_base = (seq_id * H + head_id) * S_V * S_V + (col0 + c) * S_V + j * ROWS;
+
+    vec4 s[CPL][ROWS / 4];
+    [[unroll]] for (uint m = 0; m < CPL; m++) {
+        [[unroll]] for (uint i = 0; i < ROWS / 4; i++) {
+            const uint o = state_base + m * S_V + 4 * i;
+            s[m][i] = vec4(data_state[o], data_state[o + 1], data_state[o + 2], data_state[o + 3]);
+        }
+    }
+
+    for (uint t0 = 0; t0 < n_tokens; t0 += CHUNK) {
+        const uint nt = min(CHUNK, n_tokens - t0);
+
+        barrier();
+        for (uint e = tid; e < nt * (S_V / 4); e += WG_SIZE) {
+            const uint t  = e / (S_V / 4);
+            const uint r4 = e % (S_V / 4);
+            const uint dst_i = t * KQ_STRIDE + r4 + r4 / (ROWS / 4);
+            const uint ko = iq3 * sk3 + (t0 + t) * sk2 + iq1 * sk1 + 4 * r4;
+            const uint qo = iq3 * sq3 + (t0 + t) * sq2 + iq1 * sq1 + 4 * r4;
+            sh_k[dst_i] = vec4(data_k[ko], data_k[ko + 1], data_k[ko + 2], data_k[ko + 3]);
+            sh_q[dst_i] = vec4(data_q[qo], data_q[qo + 1], data_q[qo + 2], data_q[qo + 3]);
+        }
+        for (uint e = tid; e < nt * COLS; e += WG_SIZE) {
+            const uint t = e / COLS;
+            sh_v[e] = data_v[seq_id * sv3 + (t0 + t) * sv2 + head_id * sv1 + col0 + e % COLS];
+        }
+        if (tid < nt) {
+            const uint gb_off = seq_id * sb3 + (t0 + tid) * sb2 + head_id * sb1;
+            sh_g[tid] = exp(data_g[gb_off]);
+            sh_b[tid] = data_beta[gb_off];
+        }
+        barrier();
+
+        for (uint t = 0; t < nt; t++) {
+            const uint kq_base = t * KQ_STRIDE + j * (ROWS / 4 + 1);
+
+            vec4 kr[ROWS / 4];
+            float kv[CPL];
+            [[unroll]] for (uint m = 0; m < CPL; m++) {
+                kv[m] = 0.0;
+            }
+            [[unroll]] for (uint i = 0; i < ROWS / 4; i++) {
+                kr[i] = sh_k[kq_base + i];
+                [[unroll]] for (uint m = 0; m < CPL; m++) {
+                    kv[m] += dot(s[m][i], kr[i]);
+                }
+            }
+
+            const float g = sh_g[t];
+            const float b = sh_b[t];
+            float delta[CPL];
+            [[unroll]] for (uint m = 0; m < CPL; m++) {
+                delta[m] = (sh_v[t * COLS + c + m] - g * reduce_lanes(kv[m])) * b;
+            }
+
+            float attn[CPL];
+            [[unroll]] for (uint m = 0; m < CPL; m++) {
+                attn[m] = 0.0;
+            }
+            [[unroll]] for (uint i = 0; i < ROWS / 4; i++) {
+                const vec4 qr = sh_q[kq_base + i];
+                [[unroll]] for (uint m = 0; m < CPL; m++) {
+                    s[m][i] = g * s[m][i] + kr[i] * delta[m];
+                    attn[m] += dot(s[m][i], qr);
+                }
+            }
+
+            const uint out_off = ((seq_id * n_tokens + t0 + t) * H + head_id) * S_V + col0 + c;
+            [[unroll]] for (uint m = 0; m < CPL; m++) {
+                const float a = reduce_lanes(attn[m]);
+                if (j == 0) {
+                    data_dst[out_off + m] = a * scale;
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint m = 0; m < CPL; m++) {
+        [[unroll]] for (uint i = 0; i < ROWS / 4; i++) {
+            const uint o = s_off + state_base + m * S_V + 4 * i;
+            data_dst[o]     = s[m][i].x;
+            data_dst[o + 1] = s[m][i].y;
+            data_dst[o + 2] = s[m][i].z;
+            data_dst[o + 3] = s[m][i].w;
+        }
+    }
+}
