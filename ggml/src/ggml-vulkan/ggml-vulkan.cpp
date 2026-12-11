@@ -9853,7 +9853,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    // Sparse prefill: with a sparse mask hint and KV >= ratio * hint, use the GQA layout (one workgroup per query token)
+    // also for N > 8, so the sparse path gathers only the selected rows of each token. 0 turns it off.
+    static const int64_t sparse_prefill_ratio = getenv("GGML_VK_FA_SPARSE_PREFILL_RATIO") ? atoi(getenv("GGML_VK_FA_SPARSE_PREFILL_RATIO")) : 9;
+    const int64_t n_kv_hint = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    const bool kv_f16_eff = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
+    const bool sparse_prefill = N > 8 && sparse_prefill_ratio > 0 && n_kv_hint > 0 && !kv_rows && !ctx->device->coopmat2 &&
+                                getenv("GGML_VK_FA_SPARSE_DISABLE") == nullptr &&
+                                ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f && nem0 == KV &&
+                                (int64_t)KV >= std::max<int64_t>(4096, std::max<int64_t>(sparse_prefill_ratio, kv_f16_eff ? 2 : 16) * n_kv_hint);
+
+    if ((N <= 8 || sparse_prefill) && qk_ratio > 1 && qk_ratio <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
